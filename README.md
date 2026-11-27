@@ -5,7 +5,8 @@
 ---
 
 ## 核心特性
-
+* **自用无面板**：纯官方搭建，无第三方插件。
+* **精简简单**：无需复杂配置到手即用。
 * **多系统兼容**：支持 Alpine Linux、Debian、Ubuntu。
 * **官方源拉取**：核心文件均从 Xray 官方仓库获取，安全可靠。
 * **防偷安全加固**：内置 Xray 官方防偷配置方案（参考 [XTLS/Xray-examples: VLESS-TCP-REALITY (without being stolen)](https://github.com/XTLS/Xray-examples/tree/main/VLESS-TCP-REALITY%20(without%20being%20stolen))）。
