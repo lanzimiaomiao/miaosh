@@ -3,9 +3,12 @@
 
 
 ```
-这是一个适配alpine debian/ubuntu 基于xray内核安装reality+hy2协议的一键脚本
-该脚本是找gemini ai搓的
+这是一个适配alpine/debian/ubuntu 基于xray内核安装reality+hy2协议的一键脚本
+该脚本是gemini搓的
 安装的文件都是从xray官方仓库获取
+默认配置xray官方防偷配置+增加了hy2自签+pinSHA256配置
+https://github.com/XTLS/Xray-examples/tree/main/VLESS-TCP-REALITY%20(without%20being%20stolen)
+输出节点v2ray和clash格式方便导入
 ```
 
 **alpine安装环境**
