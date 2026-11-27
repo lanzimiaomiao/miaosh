@@ -12,6 +12,7 @@ LOG_PATH="/var/log/xray.log"
 CERT_FILE="/etc/xray/server.crt"
 KEY_FILE="/etc/xray/server.key"
 INFO_FILE="/etc/xray/nodes.txt"
+SYSTEMD_SERVICE="/etc/systemd/system/xray.service"
 
 if [ "$(id -u)" -ne 0 ]; then
     echo -e "${RED}Error: Please run as root!${NC}"
@@ -25,6 +26,93 @@ case ${ARCH} in
     aarch64) X_ARCH="arm64-v8a" ;;
     *) echo "不支持的架构"; exit 1 ;;
 esac
+
+# 服务管理适配辅助函数（保留原有 Alpine rc-service/rc-update，补充 Debian/Ubuntu systemd）
+is_systemd() {
+    command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]
+}
+
+ensure_systemd_unit() {
+    cat << 'SYSTEMD_UNIT' > "${SYSTEMD_SERVICE}"
+[Unit]
+Description=Xray Reality Service
+After=network.target nss-lookup.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/xray run -c /etc/xray/config.json
+Restart=on-failure
+RestartSec=3s
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target
+SYSTEMD_UNIT
+    systemctl daemon-reload >/dev/null 2>&1
+}
+
+svc_start() {
+    if is_systemd; then
+        [ -f "${SYSTEMD_SERVICE}" ] || ensure_systemd_unit
+        systemctl start xray >/dev/null 2>&1
+    elif [ -f /etc/init.d/xray ]; then
+        rc-service xray start 2>/dev/null
+    fi
+}
+
+svc_stop() {
+    if is_systemd; then
+        systemctl stop xray >/dev/null 2>&1
+    elif [ -f /etc/init.d/xray ]; then
+        rc-service xray stop 2>/dev/null
+    fi
+}
+
+svc_restart() {
+    if is_systemd; then
+        [ -f "${SYSTEMD_SERVICE}" ] || ensure_systemd_unit
+        systemctl restart xray >/dev/null 2>&1
+    elif [ -f /etc/init.d/xray ]; then
+        rc-service xray restart
+    fi
+}
+
+svc_enable() {
+    if is_systemd; then
+        ensure_systemd_unit
+        systemctl enable xray >/dev/null 2>&1
+    elif [ -f /etc/init.d/xray ]; then
+        rc-update add xray default
+    fi
+}
+
+svc_disable_remove() {
+    if is_systemd; then
+        systemctl stop xray >/dev/null 2>&1
+        systemctl disable xray >/dev/null 2>&1
+        rm -f "${SYSTEMD_SERVICE}" /etc/systemd/system/multi-user.target.wants/xray.service
+        systemctl daemon-reload >/dev/null 2>&1
+    fi
+    if [ -f /etc/init.d/xray ]; then
+        rc-service xray stop 2>/dev/null && rc-update del xray default 2>/dev/null
+    fi
+}
+
+install_pkg_deps() {
+    if command -v apk >/dev/null 2>&1; then
+        apk update && apk add curl unzip openssl ca-certificates uuidgen tar gcompat libc6-compat > /dev/null 2>&1
+    elif command -v apt-get >/dev/null 2>&1; then
+        DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl unzip openssl ca-certificates uuid-runtime tar > /dev/null 2>&1
+    fi
+}
+
+install_update_pkg_deps() {
+    if command -v apk >/dev/null 2>&1; then
+        apk add --no-cache curl unzip ca-certificates gcompat libc6-compat > /dev/null 2>&1
+    elif command -v apt-get >/dev/null 2>&1; then
+        DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl unzip ca-certificates > /dev/null 2>&1
+    fi
+}
 
 # 格式化输出双栈节点信息（统一写入 INFO_FILE，便于复制）
 write_nodes_info() {
@@ -78,7 +166,7 @@ write_nodes_info() {
 # 1. 清理函数
 do_cleanup() {
     echo -e "${BLUE}正在清理旧环境...${NC}"
-    [ -f /etc/init.d/xray ] && rc-service xray stop 2>/dev/null && rc-update del xray default 2>/dev/null
+    svc_disable_remove
     killall xray 2>/dev/null || pkill -f "${XRAY_BIN}" 2>/dev/null
     rm -rf /etc/xray /usr/local/share/xray ${XRAY_BIN} ${LOG_PATH} /etc/init.d/xray /run/xray.pid
     rm -rf /tmp/xray.zip /tmp/xray_tmp /tmp/xray_update.zip /tmp/xray_update_tmp
@@ -87,7 +175,7 @@ do_cleanup() {
 # 2. 安装依赖并下载
 download_xray() {
     echo -e "${BLUE}安装依赖 (含 libc6-compat 兼容库)...${NC}"
-    apk update && apk add curl unzip openssl ca-certificates uuidgen tar gcompat libc6-compat > /dev/null 2>&1
+    install_pkg_deps
 
     echo -e "${BLUE}获取最新版本...${NC}"
 # 尝试从官方 release 页面抓取
@@ -119,19 +207,19 @@ do_update() {
     fi
 
     echo -e "${BLUE}正在检查官方 Xray-core 最新版本...${NC}"
-    apk add --no-cache curl unzip ca-certificates gcompat libc6-compat > /dev/null 2>&1
+    install_update_pkg_deps
 
     NEW_VER=$(curl -s https://github.com/XTLS/Xray-core/releases/latest | grep -oP 'v[0-9]+\.[0-9]+\.[0-9]+' | head -n 1)
     [ -z "$NEW_VER" ] && NEW_VER="v26.3.27"
 
     echo -e "${BLUE}停止 Xray 服务并下载官方核心 ${NEW_VER}（保留原有 UUID / 密钥 / 配置）...${NC}"
-    [ -f /etc/init.d/xray ] && rc-service xray stop 2>/dev/null
+    svc_stop
 
     rm -rf /tmp/xray_update.zip /tmp/xray_update_tmp
     if ! curl -L -o /tmp/xray_update.zip "https://github.com/XTLS/Xray-core/releases/download/${NEW_VER}/Xray-linux-${X_ARCH}.zip"; then
         echo -e "${RED}下载官方 Xray 核心失败，正在恢复启动原服务...${NC}"
         rm -rf /tmp/xray_update.zip
-        [ -f /etc/init.d/xray ] && rc-service xray start 2>/dev/null
+        svc_start
         return 1
     fi
 
@@ -139,7 +227,7 @@ do_update() {
     if ! unzip -o /tmp/xray_update.zip -d /tmp/xray_update_tmp > /dev/null 2>&1 || [ ! -f /tmp/xray_update_tmp/xray ]; then
         echo -e "${RED}解压官方 Xray 核心失败，正在恢复启动原服务...${NC}"
         rm -rf /tmp/xray_update.zip /tmp/xray_update_tmp
-        [ -f /etc/init.d/xray ] && rc-service xray start 2>/dev/null
+        svc_start
         return 1
     fi
 
@@ -148,8 +236,8 @@ do_update() {
     chmod +x "${XRAY_BIN}"
     rm -rf /tmp/xray_update.zip /tmp/xray_update_tmp
 
-    if [ -f /etc/init.d/xray ]; then
-        rc-service xray restart
+    if is_systemd || [ -f /etc/init.d/xray ]; then
+        svc_restart
     else
         "${XRAY_BIN}" run -c "${CONF_PATH}" > "${LOG_PATH}" 2>&1 &
     fi
@@ -186,8 +274,8 @@ do_change_password() {
 
     sed -i "s/${OLD_UUID}/${NEW_UUID}/g" "${CONF_PATH}"
 
-    if [ -f /etc/init.d/xray ]; then
-        rc-service xray restart
+    if is_systemd || [ -f /etc/init.d/xray ]; then
+        svc_restart
     else
         killall xray 2>/dev/null || pkill -f "${XRAY_BIN}" 2>/dev/null
         "${XRAY_BIN}" run -c "${CONF_PATH}" > "${LOG_PATH}" 2>&1 &
@@ -291,8 +379,8 @@ do_change_sni() {
 
     sed -i "s/${OLD_SNI}/${NEW_SNI}/g" "${CONF_PATH}"
 
-    if [ -f /etc/init.d/xray ]; then
-        rc-service xray restart
+    if is_systemd || [ -f /etc/init.d/xray ]; then
+        svc_restart
     else
         killall xray 2>/dev/null || pkill -f "${XRAY_BIN}" 2>/dev/null
         "${XRAY_BIN}" run -c "${CONF_PATH}" > "${LOG_PATH}" 2>&1 &
@@ -439,7 +527,11 @@ do_install() {
 CONF
 
     # 6. 服务配置
-    cat << 'SERVICE' > /etc/init.d/xray
+    if is_systemd; then
+        svc_enable
+        svc_restart
+    else
+        cat << 'SERVICE' > /etc/init.d/xray
 #!/sbin/openrc-run
 description="Xray Reality"
 command="/usr/local/bin/xray"
@@ -448,9 +540,10 @@ command_background="yes"
 pidfile="/run/${RC_SVCNAME}.pid"
 depend() { need net; after firewall; }
 SERVICE
-    chmod +x /etc/init.d/xray
-    rc-update add xray default
-    rc-service xray restart
+        chmod +x /etc/init.d/xray
+        rc-update add xray default
+        rc-service xray restart
+    fi
 
     # 7. 分离双栈输出并保存节点信息
     sleep 2
