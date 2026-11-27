@@ -35,8 +35,7 @@ apt install curl bash wget
 ## 快速安装
 
 ```bash
-wget -O xray.sh [https://github.com/lanzimiaomiao-prog/miaosh/raw/main/xray.sh](https://github.com/lanzimiaomiao-prog/miaosh/raw/main/xray.sh)
-bash xray.sh
+wget -O xray.sh https://github.com/lanzimiaomiao-prog/miaosh/raw/main/xray.sh && bash xray.sh
 ```
 
 ---
