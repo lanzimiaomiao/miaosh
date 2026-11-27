@@ -11,6 +11,7 @@ XRAY_BIN="/usr/local/bin/xray"
 LOG_PATH="/var/log/xray.log"
 CERT_FILE="/etc/xray/server.crt"
 KEY_FILE="/etc/xray/server.key"
+INFO_FILE="/etc/xray/nodes.txt"
 
 # 获取架构
 ARCH=$(uname -m)
@@ -38,10 +39,10 @@ NEW_VER=$(curl -s https://github.com/XTLS/Xray-core/releases/latest | grep -oP '
 
 # 如果抓取失败，至少给一个 2026 年的版本作为兜底
 [ -z "$NEW_VER" ] && NEW_VER="v26.3.27"
-    
+
     echo -e "${GREEN}下载版本: ${NEW_VER}${NC}"
     curl -L -o /tmp/xray.zip "https://github.com/XTLS/Xray-core/releases/download/${NEW_VER}/Xray-linux-${X_ARCH}.zip"
-    
+
     mkdir -p /etc/xray /usr/local/share/xray /tmp/xray_tmp
     unzip -o /tmp/xray.zip -d /tmp/xray_tmp
     mv -f /tmp/xray_tmp/xray ${XRAY_BIN}
@@ -69,39 +70,29 @@ if [ "$1" = "update" ]; then do_update; fi
 do_cleanup
 download_xray
 
-# 4. 密钥生成 (增强兼容性修复版)
+# 4. 密钥生成 (兼容新版 xray x25519 输出格式)
 echo -e "${BLUE}生成 Reality 密钥对...${NC}"
 X_KEYS_ALL=$(${XRAY_BIN} x25519 2>/dev/null)
 UUID=$(${XRAY_BIN} uuid 2>/dev/null)
 
-# 使用更宽泛的正则匹配：匹配 Key 后面的内容（忽略大小写，兼容冒号或空格）
-PRIVATE_KEY=$(echo "${X_KEYS_ALL}" | grep -i "Private" | awk '{print $NF}' | tr -d '\r\n ')
-PUBLIC_KEY=$(echo "${X_KEYS_ALL}" | grep -i "Public" | awk '{print $NF}' | tr -d '\r\n ')
+# 兼容 PrivateKey: 与 Password (PublicKey): 格式，按冒号取后半段并去空白
+PRIVATE_KEY=$(echo "${X_KEYS_ALL}" | grep -iE "PrivateKey|Private" | awk -F':' '{print $NF}' | tr -d '[:space:]')
+PUBLIC_KEY=$(echo "${X_KEYS_ALL}" | grep -iE "Password|PublicKey|Public" | awk -F':' '{print $NF}' | tr -d '[:space:]')
 
 SHORT_ID=$(openssl rand -hex 4)
-DEST_DOMAIN="speed.cloudflare.com"
-
-# 检查变量是否真的拿到了值
-if [ -z "$PRIVATE_KEY" ] || [ -z "$PUBLIC_KEY" ]; then
-    echo -e "${RED}密钥提取仍然失败！调试信息：${NC}"
-    echo "原始输出: ${X_KEYS_ALL}"
-    exit 1
-fi
-
-SHORT_ID=$(openssl rand -hex 4)
-DEST_DOMAIN="speed.cloudflare.com"
-
-# 生成自签名证书
-openssl req -x509 -nodes -newkey rsa:2048 -keyout ${KEY_FILE} -out ${CERT_FILE} -days 3650 -subj "/CN=${DEST_DOMAIN}" > /dev/null 2>&1
-
-# 使用指定方式提取 SHA256 Fingerprint 并进行 URL 编码替换 (冒号转 %3A)
-CERT_PIN=$(openssl x509 -noout -fingerprint -sha256 -in ${CERT_FILE} | cut -d'=' -f2)
+DEST_DOMAIN="www.cloudflare.com"
 
 if [ -z "$PRIVATE_KEY" ] || [ -z "$PUBLIC_KEY" ]; then
     echo -e "${RED}密钥提取失败！Xray 输出内容如下：${NC}"
     echo "${X_KEYS_ALL}"
     exit 1
 fi
+
+# 生成自签名证书
+openssl req -x509 -nodes -newkey rsa:2048 -keyout ${KEY_FILE} -out ${CERT_FILE} -days 3650 -subj "/CN=${DEST_DOMAIN}" > /dev/null 2>&1
+
+# 提取 SHA256 Fingerprint 并进行 URL 编码替换 (冒号转 %3A)
+CERT_PIN=$(openssl x509 -noout -fingerprint -sha256 -in ${CERT_FILE} | cut -d'=' -f2 | tr -d '[:space:]' | sed 's/:/%3A/g')
 
 # 5. 写入防刷流量配置
 cat << CONF > ${CONF_PATH}
@@ -134,7 +125,7 @@ cat << CONF > ${CONF_PATH}
                     "fingerprint": "random"
                 }
             },
-            
+
             "sniffing": { "enabled": true, "destOverride": ["http", "tls", "quic"], "routeOnly": true }
         },
         {
@@ -195,46 +186,52 @@ chmod +x /etc/init.d/xray
 rc-update add xray default
 rc-service xray restart
 
-# 7. 分离双栈输出
+# 7. 分离双栈输出并保存节点信息
 sleep 2
 PID=$(pidof xray)
 IP4=$(curl -s4 ifconfig.me)
 IP6=$(curl -s6 ifconfig.me)
 
+{
+    echo ""
+    echo -e "${GREEN}================ 节点信息 (Reality 防刷版) ===================${NC}"
+    echo -e "配置文件: ${BLUE}${CONF_PATH}${NC}"
+    echo "------------------------------------------------"
+
+    # IPv4 节点
+    if [ -n "$IP4" ]; then
+        echo -e "${BLUE}[IPv4 reality节点信息]${NC}"
+        echo -e "v2RayN: vless://${UUID}@${IP4}:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${DEST_DOMAIN}&fp=random&pbk=${PUBLIC_KEY}&sid=${SHORT_ID}&type=tcp&headerType=none#Reality_V4"
+        echo -e "Clash: - {name: Reality_V4, type: vless, server: '${IP4}', port: 443, uuid: ${UUID}, udp: true, tls: true, flow: xtls-rprx-vision, servername: ${DEST_DOMAIN}, network: tcp, reality-opts: {public-key: ${PUBLIC_KEY}, short-id: ${SHORT_ID}}, client-fingerprint: random}"
+        echo ""
+        echo -e "${BLUE}[IPv4 Hysteria2节点信息]${NC}"
+        echo -e "hysteria2://${UUID}@${IP4}:443?sni=${DEST_DOMAIN}&insecure=0&allowInsecure=0&pinSHA256=${CERT_PIN}#Hysteria_V4"
+        echo -e "Clash: - {name: \"Hysteria_V4\", type: hysteria2, server: ${IP4}, port: 443, password: ${UUID}, up: \"100 Mbps\", down: \"200 Mbps\", sni: ${DEST_DOMAIN}, skip-cert-verify: false, fingerprint: \"${CERT_PIN}\", alpn: [h3]}"
+        echo ""
+    fi
+
+    # IPv6 节点
+    if [ -n "$IP6" ]; then
+        echo -e "${BLUE}[IPv6 reality节点信息]${NC}"
+        echo -e "v2RayN: vless://${UUID}@[${IP6}]:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${DEST_DOMAIN}&fp=random&pbk=${PUBLIC_KEY}&sid=${SHORT_ID}&type=tcp&headerType=none#Reality_V6"
+        echo -e "Clash: - {name: Reality_V6, type: vless, server: '${IP6}', port: 443, uuid: ${UUID}, udp: true, tls: true, flow: xtls-rprx-vision, servername: ${DEST_DOMAIN}, network: tcp, reality-opts: {public-key: ${PUBLIC_KEY}, short-id: ${SHORT_ID}}, client-fingerprint: random}"
+        echo ""
+        echo -e "${BLUE}[IPv6 Hysteria2节点信息]${NC}"
+        echo -e "hysteria2://${UUID}@[${IP6}]:443?sni=${DEST_DOMAIN}&insecure=0&allowInsecure=0&pinSHA256=${CERT_PIN}#Hysteria_V6"
+        echo -e "Clash: - {name: \"Hysteria_V6\", type: hysteria2, server: [${IP6}], port: 443, password: ${UUID}, up: \"100 Mbps\", down: \"200 Mbps\", sni: ${DEST_DOMAIN}, skip-cert-verify: false, fingerprint: \"${CERT_PIN}\", alpn: [h3]}"
+        echo ""
+    fi
+} > "${INFO_FILE}"
+
 echo ""
 echo -e "${GREEN}================ 安装完成 (Reality 防刷版) ===================${NC}"
 [ -n "$PID" ] && echo -e "运行状态: ${GREEN}运行中 (PID: $PID)${NC}" || echo -e "运行状态: ${RED}启动失败${NC}"
-echo -e "配置文件: ${BLUE}${CONF_PATH}${NC}"
-echo "------------------------------------------------"
-
-# IPv4 节点
-if [ -n "$IP4" ]; then
-    echo -e "${BLUE}[IPv4 reality节点信息]${NC}"
-    echo -e "v2RayN: vless://${UUID}@${IP4}:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${DEST_DOMAIN}&fp=random&pbk=${PUBLIC_KEY}&sid=${SHORT_ID}&type=tcp&headerType=none#Reality_V4"
-    echo -e "Clash: - {name: Reality_V4, type: vless, server: '${IP4}', port: 443, uuid: ${UUID}, udp: true, tls: true, flow: xtls-rprx-vision, servername: ${DEST_DOMAIN}, network: tcp, reality-opts: {public-key: ${PUBLIC_KEY}, short-id: ${SHORT_ID}}, client-fingerprint: random}"
-    echo ""
-    echo -e "${BLUE}[IPv4 Hysteria2节点信息]${NC}"
-    echo -e "hysteria2://${UUID}@${IP4}:443?sni=${DEST_DOMAIN}&insecure=0&allowInsecure=0&pinSHA256=${CERT_PIN}#Hysteria_V4"
-    echo -e "Clash: - {name: "Hysteria_V4", type: hysteria2, server: ${IP4}, port: 443, password: ${UUID}, up: "100 Mbps", down: "200 Mbps", sni: ${DEST_DOMAIN}, skip-cert-verify: false, fingerprint: "${CERT_PIN}", alpn: [h3]}"
-    echo ""
-fi
-
-# IPv6 节点
-if [ -n "$IP6" ]; then
-    echo -e "${BLUE}[IPv6 reality节点信息]${NC}"
-    echo -e "v2RayN: vless://${UUID}@[${IP6}]:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${DEST_DOMAIN}&fp=random&pbk=${PUBLIC_KEY}&sid=${SHORT_ID}&type=tcp&headerType=none#Reality_V6"
-    echo -e "Clash: - {name: Reality_V6, type: vless, server: '${IP6}', port: 443, uuid: ${UUID}, udp: true, tls: true, flow: xtls-rprx-vision, servername: ${DEST_DOMAIN}, network: tcp, reality-opts: {public-key: ${PUBLIC_KEY}, short-id: ${SHORT_ID}}, client-fingerprint: random}"
-    echo ""
-    echo -e "${BLUE}[IPv6 Hysteria2节点信息]${NC}"
-    echo -e "hysteria2://${UUID}@[${IP6}]:443?sni=${DEST_DOMAIN}&insecure=0&allowInsecure=0&pinSHA256=${CERT_PIN}#Hysteria_V6"
-    echo -e "Clash: - {name: "Hysteria_V6", type: hysteria2, server: ${IP4}, port: 443, password: ${UUID}, up: "100 Mbps", down: "200 Mbps", sni: ${DEST_DOMAIN}, skip-cert-verify: false, fingerprint: "${CERT_PIN}", alpn: [h3]}"
-    echo ""
-fi
-
+cat "${INFO_FILE}"
 echo "------------------------------------------------"
 echo -e "${GREEN}[管理维护指令]${NC}"
 echo -e "1. 实时日志 (查偷流): ${BLUE}tail -f ${LOG_PATH}${NC}"
-echo -e "2. 仅更新内核: ${BLUE}sh $0 update${NC}"
-echo -e "3. 覆盖安装(刷新密钥): ${BLUE}sh $0${NC}"
-echo -e "4. 卸载服务: ${BLUE}sh $0 uninstall${NC}"
+echo -e "2. 查看当前节点: ${BLUE}cat ${INFO_FILE}${NC}"
+echo -e "3. 仅更新内核: ${BLUE}sh $0 update${NC}"
+echo -e "4. 覆盖安装(刷新密钥): ${BLUE}sh $0${NC}"
+echo -e "5. 卸载服务: ${BLUE}sh $0 uninstall${NC}"
 echo -e "${GREEN}=============================================================${NC}"
