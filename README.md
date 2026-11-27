@@ -26,5 +26,5 @@ apt install  curl bash wget
 wget https://github.com/lanzimiaomiao-prog/miaosh/raw/main/xray.sh
 bash xray.sh
 ```
-
+![image](https://github.com/lanzimiaomiao/miaosh/blob/main/image_2026-11-28_04-46-55.png)
 
